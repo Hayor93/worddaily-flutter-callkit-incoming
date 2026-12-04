@@ -372,6 +372,26 @@ class FlutterCallkitIncomingPlugin : FlutterPlugin, MethodCallHandler, ActivityA
                     reply.success(true)
                 }
 
+                "ensureMicrophoneForeground" -> {
+                    val appContext = context
+                    val data = Data(call.arguments() ?: HashMap())
+                    reply.success(appContext != null &&
+                        CallkitNotificationService.ensureMicrophoneForeground(appContext, activity, data))
+                }
+
+                "microphoneForegroundState" -> {
+                    val id = call.argument<String>("id") ?: ""
+                    reply.success(CallkitNotificationService.hasMicrophoneForeground(id))
+                }
+
+                "releaseMicrophoneForeground" -> {
+                    val id = call.argument<String>("id") ?: ""
+                    if (CallkitNotificationService.hasMicrophoneForeground(id)) {
+                        context?.let { CallkitNotificationService.stopService(it) }
+                    }
+                    reply.success(true)
+                }
+
                 "endAllCalls" -> {
                     val calls = getDataActiveCalls(context)
                     calls.forEach {

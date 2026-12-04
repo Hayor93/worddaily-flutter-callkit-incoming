@@ -6,6 +6,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -15,16 +16,49 @@ import android.os.Bundle
 import android.os.IBinder
 import android.util.Log
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 
 class CallkitNotificationService : Service() {
 
     companion object {
 
         private const val TAG = "CallkitNotificationService"
+        const val ACTION_MICROPHONE_READY = "worddaily.microphone.READY"
+        @Volatile private var foregroundCallId: String? = null
+        @Volatile private var microphoneForeground = false
+
+        fun hasMicrophoneForeground(id: String): Boolean =
+            id.isNotEmpty() && foregroundCallId == id && microphoneForeground
+
+        fun canStartMicrophone(activity: Activity?, granted: Boolean): Boolean =
+            granted && activity != null && !activity.isFinishing &&
+                (activity as? LifecycleOwner)?.lifecycle?.currentState
+                    ?.isAtLeast(Lifecycle.State.RESUMED) == true
+
+        // Only the visible call screen may promote the service to microphone.
+        fun ensureMicrophoneForeground(context: Context, activity: Activity?, requested: Data): Boolean {
+            if (hasMicrophoneForeground(requested.id)) return true
+            val granted = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if (requested.id.isBlank() || !canStartMicrophone(activity, granted)) return false
+            val data = getDataActiveCalls(context).firstOrNull { it.id == requested.id } ?: requested
+            data.isShowCallingNotification = true
+            data.type = 0
+            addCall(context, data, true)
+            return try {
+                startServiceWithAction(context, ACTION_MICROPHONE_READY, data.toBundle())
+                true
+            } catch (error: Exception) {
+                Log.w(TAG, "[WD_AUDIO] microphone_fgs_start_failed type=${error.javaClass.simpleName}")
+                false
+            }
+        }
 
         private val ActionForeground = listOf(
             CallkitConstants.ACTION_CALL_START,
-            CallkitConstants.ACTION_CALL_ACCEPT
+            CallkitConstants.ACTION_CALL_ACCEPT,
+            ACTION_MICROPHONE_READY
         )
 
 
@@ -65,6 +99,9 @@ class CallkitNotificationService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val bundle = intent?.getBundleExtra(CallkitConstants.EXTRA_CALLKIT_INCOMING_DATA)
+        if (intent?.action == ACTION_MICROPHONE_READY &&
+            hasMicrophoneForeground(bundle?.getString(CallkitConstants.EXTRA_CALLKIT_ID) ?: ""))
+            return START_STICKY
         val isForegroundAction = intent?.action in ActionForeground
         val needsPlaceholder = isForegroundAction &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -77,6 +114,10 @@ class CallkitNotificationService : Service() {
 
         try {
             when (intent?.action) {
+                ACTION_MICROPHONE_READY -> {
+                    if (bundle == null) { stopSelf(); return START_NOT_STICKY }
+                    showOngoingCallNotification(bundle)
+                }
                 CallkitConstants.ACTION_CALL_START -> {
                     intent.getBundleExtra(CallkitConstants.EXTRA_CALLKIT_INCOMING_DATA)
                         ?.let {
@@ -120,6 +161,7 @@ class CallkitNotificationService : Service() {
                                 notification.notification,
                                 typeCall > 0
                             )
+                            foregroundCallId = bundle.getString(CallkitConstants.EXTRA_CALLKIT_ID)
                             if (pluginManager == null) manager.destroy()
                         } else {
                             if (pluginManager == null) manager.destroy()
@@ -136,7 +178,7 @@ class CallkitNotificationService : Service() {
                 stopSelf()
             }
         }
-        return START_NOT_STICKY
+        return if (microphoneForeground) START_STICKY else START_NOT_STICKY
     }
 
     @SuppressLint("MissingPermission")
@@ -151,6 +193,7 @@ class CallkitNotificationService : Service() {
                 callkitNotification.notification,
                 typeCall > 0
             )
+            foregroundCallId = bundle.getString(CallkitConstants.EXTRA_CALLKIT_ID)
         }
     }
 
@@ -227,8 +270,11 @@ class CallkitNotificationService : Service() {
                 }
             }
             startForeground(notificationId, notification, mask)
+            microphoneForeground = Build.VERSION.SDK_INT < Build.VERSION_CODES.R ||
+                (mask and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) != 0
         } else {
             startForeground(notificationId, notification)
+            microphoneForeground = isPermissionGranted(Manifest.permission.RECORD_AUDIO)
         }
     }
 
@@ -237,6 +283,8 @@ class CallkitNotificationService : Service() {
 
 
     override fun onDestroy() {
+        microphoneForeground = false
+        foregroundCallId = null
         super.onDestroy()
         // Don't destroy the notification manager here as it's shared across the app
         // The plugin will handle cleanup when all engines are detached
